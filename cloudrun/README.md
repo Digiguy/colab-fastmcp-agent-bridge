@@ -1,33 +1,52 @@
 # Cloud Run Deployment (`FastMCP` Streamable HTTP)
 
-Persistent, always-on companion to `colab_fastmcp_agent_bridge.ipynb`.
+Always-on **Streamable HTTP (`2025-03-26+`)** deployment using **Google Cloud Secret Manager** + **GitHub Actions (Workload Identity Federation)**.
 
-## Environment Variables
-| Variable | Required | Default | Purpose |
-|---|---|---|---|
-| `PORT` | No | `8080` | Listening port injected by Cloud Run. |
-| `MCP_AUTH_TOKEN` | **Yes** | — | Fresh Bearer token stored in Secret Manager (`503` if unset). |
-| `MCP_SERVER_NAME` | No | `colab-fastmcp-agent-bridge` | MCP server identity name. |
-| `MCP_PATH` | No | `/mcp` | Streamable HTTP endpoint path. |
-| `MCP_WORKSPACE_ROOT` | No | `/app/workspace` | Scoped directory for `list_workspace_files` / `read_workspace_file`. |
-| `MCP_OUTPUT_ROOT` | No | `/app/output` | Scoped directory for `write_output_file`. |
+> **Security Notes:**
+> - **Never reuse the exposed Dec 20 OAuth client secret.** Generate a fresh token: `python3 -c "import secrets; print(secrets.token_urlsafe(32))"`.
+> - **GitHub Actions Secrets are write-only for CI/CD deploys** — they cannot be read back or used as live agent token handoffs. Runtime auth tokens live in **Google Cloud Secret Manager** (`mcp-auth-token`).
 
-## Quick Deploy
+## 1. Create the Runtime Secret in Google Cloud Secret Manager
+
 ```bash
-# 1. Generate a FRESH secret (NEVER reuse the exposed Dec 20 OAuth client secret)
-FRESH_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
-printf '%s' "$FRESH_TOKEN" | gcloud secrets create mcp-auth-token --data-file=-
-
-# 2. Deploy from cloudrun/ directory
-cd cloudrun
-gcloud run deploy colab-fastmcp-agent-bridge \
-  --source . \
-  --region <REGION> \
-  --set-secrets MCP_AUTH_TOKEN=mcp-auth-token:latest \
-  --no-allow-unauthenticated
+PROJECT_ID="<YOUR_GCP_PROJECT_ID>"
+echo -n "$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')" | \
+  gcloud secrets create mcp-auth-token \
+    --project="$PROJECT_ID" \
+    --replication-policy="automatic" \
+    --data-file=-
 ```
 
-## Connecting Gemini Cloud / Connected Apps
-- Gemini's remote MCP platform requires **Streamable HTTP (`2025-03-26+`)** over public HTTPS and **OAuth 2.0** (plus IAM `roles/run.invoker` when Cloud Run requires service auth).
-- Register fresh OAuth credentials in your identity provider with redirect URI `https://vertexaisearch.cloud.google.com/oauth-redirect`. Do **not** reuse any exposed December 20 OAuth secret.
-- Health probe: `GET /health` (unauthenticated liveness check). MCP endpoint: `POST /mcp` (authenticated Streamable HTTP).
+Grant your Cloud Run runtime service account `roles/secretmanager.secretAccessor` on `mcp-auth-token`.
+
+## 2. Configure GitHub Actions Secrets (Repo Settings)
+
+In GitHub (**Settings → Secrets and variables → Actions → New repository secret**), add:
+
+| Secret Name | Purpose |
+|---|---|
+| `WIF_PROVIDER` | Workload Identity Provider resource name (`projects/.../providers/...`) |
+| `WIF_SERVICE_ACCOUNT` | Deployer service account email with Cloud Run & Artifact Registry permissions |
+| `GCP_PROJECT_ID` | Google Cloud project ID |
+| `GCP_REGION` | Cloud Run region (e.g., `us-central1` or `northamerica-northeast1`) |
+| `CLOUDRUN_SERVICE` | Cloud Run service name (e.g., `fastmcp-agent-bridge`) |
+
+## 3. Deploy via GitHub Actions (`.github/workflows/deploy-cloudrun.yml`)
+
+Every push to `main` touching `cloudrun/**` (or manual **workflow_dispatch**) builds `cloudrun/Dockerfile` and deploys with:
+
+```bash
+--set-secrets "MCP_AUTH_TOKEN=mcp-auth-token:latest"
+```
+
+## 4. Manual One-Command Deploy (Fallback)
+
+```bash
+gcloud run deploy fastmcp-agent-bridge \
+  --source ./cloudrun \
+  --region us-central1 \
+  --allow-unauthenticated \
+  --set-secrets "MCP_AUTH_TOKEN=mcp-auth-token:latest"
+```
+
+Keep `--allow-unauthenticated` only when `MCP_AUTH_TOKEN` middleware is enforced (as in `cloudrun/server.py`), or remove it and use Cloud Run IAM / OAuth.
